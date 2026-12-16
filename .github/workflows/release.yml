@@ -1,0 +1,257 @@
+# Manually dispatched release from main. Build and smoke-test jobs run with a
+# read-only token. Only the publish job can write, it is gated by the
+# "release" environment, and it never checks out or runs repository code.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, SemVer without a leading v (for example 1.2.3 or 1.2.3-rc.1). Becomes tag v<version>."
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    name: validate request
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - name: Validate ref, version, and tag
+        id: check
+        env:
+          VERSION: ${{ inputs.version }}
+          RELEASE_ENABLED: ${{ vars.RELEASE_ENABLED }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ "${RELEASE_ENABLED}" != true ]]; then
+            echo '::error::Configure release reviewers, main-only deployments and immutable releases before setting RELEASE_ENABLED=true.'
+            exit 1
+          fi
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::releases must be dispatched from refs/heads/main, got ${GITHUB_REF}"
+            exit 1
+          fi
+
+          # SemVer 2.0.0 core and pre-release. Build metadata (+...) is
+          # rejected because it does not make a version distinct.
+          num='(0|[1-9][0-9]*)'
+          pre_id='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
+          semver="^${num}\.${num}\.${num}(-${pre_id}(\.${pre_id})*)?$"
+          if (( ${#VERSION} > 64 )) || [[ ! "${VERSION}" =~ ${semver} ]]; then
+            echo "::error::version must be SemVer 2.0.0 without a leading v or build metadata (max 64 chars)"
+            exit 1
+          fi
+          tag="v${VERSION}"
+
+          if [[ $(gh api "repos/${GH_REPO}/git/ref/heads/main" --jq .object.sha) != "${GITHUB_SHA}" ]]; then
+            echo "::error::${GITHUB_SHA} is not the current main commit"
+            exit 1
+          fi
+
+          # Early, friendly no-clobber check. The publish job's atomic tag
+          # creation is the authoritative guard.
+          count="$(gh api "repos/${GH_REPO}/git/matching-refs/tags/${tag}" \
+            --jq "map(select(.ref == \"refs/tags/${tag}\")) | length")"
+          if [[ "${count}" != "0" ]]; then
+            echo "::error::tag ${tag} already exists"
+            exit 1
+          fi
+          if out="$(gh api "repos/${GH_REPO}/releases/tags/${tag}" 2>&1)"; then
+            echo "::error::a release for ${tag} already exists"
+            exit 1
+          elif [[ "${out}" != *"HTTP 404"* ]]; then
+            echo "::error::could not check for an existing release: ${out}"
+            exit 1
+          fi
+
+          prerelease=false
+          [[ "${VERSION}" == *-* ]] && prerelease=true
+          {
+            echo "tag=${tag}"
+            echo "prerelease=${prerelease}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Releasing ${tag} from ${GITHUB_SHA} (prerelease=${prerelease})"
+
+  build:
+    name: build
+    needs: validate
+    permissions:
+      contents: read
+    uses: $/.github/workflows/build.yml
+
+  publish:
+    name: publish release
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: release
+    permissions:
+      contents: write # create the tag, draft release, assets, and publish
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+      GH_REPO: ${{ github.repository }}
+      # Keep in sync with the build.yml matrix.
+      EXPECTED_ASSETS: >-
+        postgres-13.23-linux-amd64.tar.xz
+        postgres-13.23-linux-arm64.tar.xz
+        postgres-17.12-linux-amd64.tar.xz
+        postgres-17.12-linux-arm64.tar.xz
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: postgres-*-linux-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+
+      - name: Verify artifacts and write SHA256SUMS
+        run: |
+          cd "${RUNNER_TEMP}/dist"
+          read -r -a assets <<< "${EXPECTED_ASSETS}"
+
+          want="$(for a in "${assets[@]}"; do printf 'f %s\nf %s.sha256\n' "${a}" "${a}"; done | LC_ALL=C sort)"
+          have="$(find . -mindepth 1 -printf '%y %P\n' | LC_ALL=C sort)"
+          if [[ "${want}" != "${have}" ]]; then
+            echo "::error::unexpected artifact contents"
+            diff <(echo "${want}") <(echo "${have}") || true
+            exit 1
+          fi
+
+          : > SHA256SUMS
+          for a in "${assets[@]}"; do
+            line="$(<"${a}.sha256")"
+            sum="${line%%  *}"
+            file="${line#*  }"
+            if [[ ! "${sum}" =~ ^[0-9a-f]{64}$ || "${file}" != "${a}" ]]; then
+              echo "::error::malformed checksum file ${a}.sha256"
+              exit 1
+            fi
+            echo "${line}" >> SHA256SUMS
+            rm -- "${a}.sha256"
+          done
+          sha256sum --strict -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Confirm no tag or release exists for this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count="$(gh api "repos/${GH_REPO}/git/matching-refs/tags/${TAG}" \
+            --jq "map(select(.ref == \"refs/tags/${TAG}\")) | length")"
+          if [[ "${count}" != "0" ]]; then
+            echo "::error::tag ${TAG} already exists"
+            exit 1
+          fi
+          # Drafts are only visible with write access, so check them here.
+          ids="$(gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"${TAG}\") | .id")"
+          if [[ -n "${ids}" ]]; then
+            echo "::error::a release or draft for ${TAG} already exists: ${ids}"
+            exit 1
+          fi
+
+      # Creating the ref fails if it already exists, so this is the atomic
+      # no-clobber point. A failed run after this step leaves the tag (and
+      # possibly a draft) in place on purpose; release a new version instead.
+      - name: Create tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/${GH_REPO}/git/refs" \
+            -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" > /dev/null
+          echo "Created ${TAG} at ${GITHUB_SHA}"
+
+      - name: Create draft release and upload assets
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "${RUNNER_TEMP}/dist"
+          read -r -a assets <<< "${EXPECTED_ASSETS}"
+          latest=true
+          [[ "${PRERELEASE}" == "true" ]] && latest=false
+          # shellcheck disable=SC2016 # literal Markdown code fence
+          body="$(printf 'Commit: %s\n\nSHA256SUMS:\n```\n%s\n```\n' "${GITHUB_SHA}" "$(<SHA256SUMS)")"
+
+          id="$(gh api -X POST "repos/${GH_REPO}/releases" \
+            -f tag_name="${TAG}" -f name="${TAG}" -f body="${body}" \
+            -F draft=true -F prerelease="${PRERELEASE}" -f make_latest="${latest}" \
+            --jq .id)"
+          echo "id=${id}" >> "${GITHUB_OUTPUT}"
+
+          gh release upload "${TAG}" -- "${assets[@]}" SHA256SUMS
+
+      - name: Verify uploaded assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+        run: |
+          cd "${RUNNER_TEMP}/dist"
+          read -r -a assets <<< "${EXPECTED_ASSETS}"
+          gh api "repos/${GH_REPO}/releases/${RELEASE_ID}" > "${RUNNER_TEMP}/release.json"
+
+          jq -e --arg tag "${TAG}" '.draft == true and .tag_name == $tag' \
+            "${RUNNER_TEMP}/release.json" > /dev/null
+
+          want="$(printf '%s\n' "${assets[@]}" SHA256SUMS | LC_ALL=C sort)"
+          have="$(jq -r '.assets[] | select(.state == "uploaded") | .name' \
+            "${RUNNER_TEMP}/release.json" | LC_ALL=C sort)"
+          total="$(jq '.assets | length' "${RUNNER_TEMP}/release.json")"
+          if [[ "${want}" != "${have}" || "${total}" != "$(wc -l <<< "${want}")" ]]; then
+            echo "::error::draft release assets do not match the expected set"
+            diff <(echo "${want}") <(echo "${have}") || true
+            exit 1
+          fi
+
+          verify="${RUNNER_TEMP}/verify"
+          mkdir "${verify}"
+          jq -r '.assets[] | "\(.id) \(.name)"' "${RUNNER_TEMP}/release.json" |
+            while read -r asset_id name; do
+              gh api -H "Accept: application/octet-stream" \
+                "repos/${GH_REPO}/releases/assets/${asset_id}" > "${verify}/${name}" || exit 1
+            done
+          cmp -- SHA256SUMS "${verify}/SHA256SUMS"
+          (cd "${verify}" && sha256sum --strict -c SHA256SUMS)
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+        run: |
+          [[ $(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq .object.sha) == "${GITHUB_SHA}" ]]
+          gh api -X PATCH "repos/${GH_REPO}/releases/${RELEASE_ID}" \
+            -F draft=false > "${RUNNER_TEMP}/published.json"
+
+          jq -e --arg tag "${TAG}" '.draft == false and .tag_name == $tag' \
+            "${RUNNER_TEMP}/published.json" > /dev/null
+
+          tag_sha="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq .object.sha)"
+          if [[ "${tag_sha}" != "${GITHUB_SHA}" ]]; then
+            echo "::error::tag ${TAG} points to ${tag_sha}, expected ${GITHUB_SHA}"
+            exit 1
+          fi
+
+          if ! jq -e '.immutable == true' "${RUNNER_TEMP}/published.json" > /dev/null; then
+            echo "::error::release ${TAG} was published but is NOT immutable. Enable release immutability in the repository settings."
+            exit 1
+          fi
+          echo "Published immutable release $(jq -r .html_url "${RUNNER_TEMP}/published.json")"

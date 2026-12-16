@@ -1,0 +1,74 @@
+name: build
+
+on:
+  workflow_call:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: postgres ${{ matrix.postgres }} linux-${{ matrix.platform.arch }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep in sync with EXPECTED_ASSETS in release.yml.
+        postgres: ["13.23", "17.12"]
+        platform:
+          - arch: amd64
+            uname: x86_64
+            runner: ubuntu-22.04
+          - arch: arm64
+            uname: aarch64
+            runner: ubuntu-22.04-arm
+    env:
+      PG_VERSION: ${{ matrix.postgres }}
+      EXPECTED_UNAME: ${{ matrix.platform.uname }}
+      ARCHIVE: postgres-${{ matrix.postgres }}-linux-${{ matrix.platform.arch }}.tar.xz
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          [[ $(uname -m) == "$EXPECTED_UNAME" ]]
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex perl xz-utils python3 curl ca-certificates
+
+      - name: Build
+        run: setpriv --no-new-privs -- bash scripts/build.sh "$PG_VERSION"
+
+      - name: Verify checksum
+        run: |
+          cd dist
+          for file in "$ARCHIVE" "$ARCHIVE.sha256"; do
+            [[ -f $file && ! -L $file ]]
+          done
+          [[ $(sha256sum -- "$ARCHIVE") == "$(<"$ARCHIVE.sha256")" ]]
+
+      # Prove inherited reads and private writes on the relocated package.
+      - name: Smoke test
+        run: setpriv --no-new-privs -- bash tests/smoke.sh "dist/$ARCHIVE"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: postgres-${{ matrix.postgres }}-linux-${{ matrix.platform.arch }}
+          path: |
+            dist/${{ env.ARCHIVE }}
+            dist/${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
