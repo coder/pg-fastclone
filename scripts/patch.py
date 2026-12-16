@@ -89,11 +89,16 @@ copy = 'copydir(srcpath, dstpath, false);'
 target = 'dboid' if version == '13.23' else 'dst_dboid'
 indent = '\t' * (4 if version == '13.23' else 3)
 move = 'src_dbpath = GetDatabasePath(db_id, src_tblspcoid);'
+unsupported = 'dst_deftablespace != DEFAULTTABLESPACE_OID'
+if version != '13.23':
+    unsupported += ' || dbstrategy != CREATEDB_FILE_COPY'
 replace('commands/dbcommands.c', [
     (include, include + '\n' + retire + '\n#include "fastclone.h"'),
     (copy, f'if (!fc_clone(src_dboid, {target}, srcpath, dstpath))\n' + indent + copy),
     ('if (!rmtree(dstpath, true))', 'fc_retire(db_id);\n\t\tif (!rmtree(dstpath, true))'),
-    ('if (CountOtherDBBackends(src_dboid,', 'fc_check_source(src_dboid);\n\tif (CountOtherDBBackends(src_dboid,'),
+    ('if (CountOtherDBBackends(src_dboid,', f'''if (({unsupported}) && fc_is_child(src_dboid))
+		elog(ERROR, "cannot use a fastclone child as a template without FILE_COPY in the default tablespace");
+	if (CountOtherDBBackends(src_dboid,'''),
     (move, '''if (getenv("PG_FASTCLONE_PREFIX"))
 		ereport(ERROR, (errmsg("moving databases is not supported in fastclone mode")));
 	''' + move),

@@ -73,8 +73,20 @@ for pid in "${pids[@]}"; do wait "$pid"; done
 sql first_copy 'CHECKPOINT'
 [[ -f $dir/$rel && $(sql first_copy 'SELECT sum(val) FROM t') == 8192 ]]
 [[ $(sql first_copy "SELECT nextval('s')") == 1 ]]
-if sql postgres "CREATE DATABASE nested TEMPLATE first_copy$strategy" 2>"$root/nested"; then exit 1; fi
-grep -q 'cannot use a fastclone child' "$root/nested"
+# A modified child can itself be a template. Even a matching template name
+# must preserve both its private files and its original inherited relations.
+sql postgres "CREATE DATABASE tpl_child TEMPLATE first_copy$strategy"
+sql tpl_child 'CREATE TABLE extra AS SELECT 42 AS value'
+sql postgres "CREATE DATABASE nested TEMPLATE tpl_child$strategy"
+sql postgres 'DROP DATABASE tpl_child'
+[[ $(sql nested 'SELECT value FROM extra') == 42 ]]
+[[ $(sql nested 'SELECT sum(val) FROM t') == 8192 ]]
+sql nested 'UPDATE t SET val=2 WHERE i=1'
+[[ $(sql first_copy 'SELECT val FROM t WHERE i=1') == 1 ]]
+if [[ -n $strategy ]]; then
+  if sql postgres 'CREATE DATABASE unsupported TEMPLATE first_copy STRATEGY WAL_LOG' 2>"$root/nested"; then exit 1; fi
+  grep -q 'cannot use a fastclone child' "$root/nested"
+fi
 worker() {
   local name=clone_$1 db
   clone "$name"
@@ -103,6 +115,8 @@ done
 sql postgres 'DROP DATABASE tpl_test'
 [[ $(sql first_copy 'SELECT sum(val) FROM t') == 8192 ]]
 sql postgres 'DROP DATABASE first_copy'
+[[ $(sql nested 'SELECT sum(val) FROM t') == 8193 ]]
+sql postgres 'DROP DATABASE nested'
 [[ ! -d $dir ]]
 ctl stop -m fast
 if ctl -l "$root/restart" -o "$opts" start; then exit 1; fi
