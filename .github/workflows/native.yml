@@ -1,0 +1,104 @@
+name: native
+
+# Builds PostgreSQL natively on macOS and Windows and runs the portable smoke
+# test against the install. Nothing is packaged, uploaded or published.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: native-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos:
+    name: postgres ${{ matrix.postgres }} macos-${{ matrix.platform.arch }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16.9"]
+        platform:
+          - arch: arm64
+            uname: arm64
+            runner: macos-26
+          - arch: amd64
+            uname: x86_64
+            runner: macos-26-intel
+    defaults:
+      run:
+        shell: bash
+    env:
+      PG_VERSION: ${{ matrix.postgres }}
+      EXPECTED_ARCH: ${{ matrix.platform.arch }}
+      EXPECTED_UNAME: ${{ matrix.platform.uname }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          [[ $(uname -m) == "$EXPECTED_UNAME" ]]
+          bash scripts/native-build.sh "$PG_VERSION" "$RUNNER_TEMP/postgres-$PG_VERSION"
+
+      - name: Smoke test
+        run: bash tests/portable.sh "$RUNNER_TEMP/postgres-$PG_VERSION"
+
+  windows:
+    name: postgres ${{ matrix.postgres }} windows-${{ matrix.platform.arch }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16.9"]
+        platform:
+          - arch: amd64
+            runner: windows-2025
+            msystem: UCRT64
+          - arch: arm64
+            runner: windows-11-arm
+            msystem: CLANGARM64
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      PG_VERSION: ${{ matrix.postgres }}
+      EXPECTED_ARCH: ${{ matrix.platform.arch }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Packages are signature-checked by pacman. No cache, to keep runs
+      # independent like the Linux build.
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: ${{ matrix.platform.msystem }}
+          update: true
+          cache: false
+          install: make bison flex perl python curl diffutils
+          pacboy: toolchain:p
+
+      - name: Build
+        run: |
+          prefix="$(cygpath -u "$RUNNER_TEMP")/postgres-$PG_VERSION"
+          bash scripts/native-build.sh "$PG_VERSION" "$prefix"
+
+      - name: Smoke test
+        run: |
+          prefix="$(cygpath -u "$RUNNER_TEMP")/postgres-$PG_VERSION"
+          bash tests/portable.sh "$prefix"

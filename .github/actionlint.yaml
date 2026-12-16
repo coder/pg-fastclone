@@ -1,0 +1,6 @@
+# actionlint 1.7.12 predates GitHub's "$/" self-repository syntax for
+# reusable workflow calls (GA July 2026). Drop this when actionlint supports it.
+paths:
+  .github/workflows/*.yml:
+    ignore:
+      - 'reusable workflow call "\$/\.github/workflows/build\.yml" at "uses" is not following the format'

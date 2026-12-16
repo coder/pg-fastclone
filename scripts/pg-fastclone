@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Foreground server for disposable clusters only. No mounts or privileges.
+set -euo pipefail
+bin=$(cd -- "$(dirname -- "$0")" && pwd -P)
+: "${PG_FASTCLONE_PREFIX:?Set the prefix of disposable templates}"
+if [[ ! $PG_FASTCLONE_PREFIX =~ ^[a-z][a-z0-9_]{1,62}$ ]]; then
+  echo 'Invalid template prefix' >&2
+  exit 1
+fi
+exec "$bin/postgres" "$@" -c restart_after_crash=off
