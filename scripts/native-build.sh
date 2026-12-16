@@ -4,8 +4,8 @@
 #
 # Usage: bash scripts/native-build.sh <version> <absolute-install-prefix>
 #
-# The install is for disposable test clusters only. It is not relocated,
-# packaged or published. Start postgres with PG_FASTCLONE_PREFIX set to
+# The install is for disposable test clusters only. The workflow packages
+# and relocates it. Start postgres with PG_FASTCLONE_PREFIX set to
 # enable the feature; no launcher is installed.
 #
 # Environment:
@@ -171,6 +171,22 @@ fi
 log "applying patches"
 "$python" "$patch_script" "$version" "$src"
 
+# Link with relative install names from the start so moving the archive
+# doesn't require modifying signed Mach-O binaries. Both bin/ and lib/
+# resolve ../lib to the same directory.
+if [[ $os == macos ]]; then
+	"$python" - "$src/src/Makefile.shlib" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+anchor = "-install_name '$(libdir)/lib$(NAME)"
+if text.count(anchor) != 1:
+    raise SystemExit('unexpected Darwin install name')
+path.write_text(text.replace(anchor, "-install_name '@loader_path/../lib/lib$(NAME)"))
+PY
+fi
+
 cflags='-O2'
 configure_args=(
 	--prefix="$prefix"
@@ -212,6 +228,7 @@ log "compiling"
 make -C "$src" -j"$jobs"
 log "installing into $prefix"
 make -C "$src" -j"$jobs" install
+cp "$src/COPYRIGHT" "$prefix/COPYRIGHT"
 
 bin=$prefix/bin
 for tool in postgres psql pg_ctl initdb pg_isready; do
