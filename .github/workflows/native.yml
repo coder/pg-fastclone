@@ -76,10 +76,25 @@ jobs:
           mv "$prefix" "$prefix.original"
           cd dist
           if [[ $RUNNER_OS == Windows ]]; then
-            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+            # Hash in binary mode, but emit the two-space separator required
+            # by the release verifier rather than sha256sum's binary marker.
+            digest=$(sha256sum -b "$ARCHIVE")
+            digest=${digest%% *}
+            [[ $digest =~ ^[0-9a-f]{64}$ ]]
+            printf '%s  %s\n' "$digest" "$ARCHIVE" > "$ARCHIVE.sha256"
           else
             shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
           fi
+
+      - name: Verify Windows checksum format before upload
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path dist $env:ARCHIVE
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          if ([IO.File]::ReadAllText((Resolve-Path "$archive.sha256").Path) -cne "$hash  $env:ARCHIVE`n") {
+            throw 'Unexpected Windows checksum or release checksum format'
+          }
 
       - name: Smoke test relocated archive
         run: |
