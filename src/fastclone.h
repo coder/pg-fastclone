@@ -11,16 +11,15 @@ fc_exists(const char *path)
 	return false;
 }
 
-static void
-fc_check_source(Oid source)
+static bool
+fc_is_child(Oid source)
 {
 	char marker[64];
 
 	if (!getenv("PG_FASTCLONE_PREFIX"))
-		return;
+		return false;
 	snprintf(marker, sizeof(marker), "base/%u/FC_SOURCE", source);
-	if (fc_exists(marker))
-		elog(ERROR, "cannot use a fastclone child as a template");
+	return fc_exists(marker);
 }
 
 static bool
@@ -34,6 +33,11 @@ fc_clone(Oid source, Oid target, char *src, const char *dst)
 	int fd;
 
 	if (!prefix || !*prefix || strncmp(src, "base/", 5) || strncmp(dst, "base/", 5))
+		return false;
+	/* For a child, let copydir copy its private files, tombstones and
+	 * FC_SOURCE together. The new database then shares only the immutable
+	 * lower directory, never a reference to its mutable parent. */
+	if (fc_is_child(source))
 		return false;
 	name = get_database_name(source);
 	if (!name || strncmp(name, prefix, strlen(prefix)))
