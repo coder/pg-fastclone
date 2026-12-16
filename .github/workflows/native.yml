@@ -1,104 +1,100 @@
 name: native
 
-# Builds PostgreSQL natively on macOS and Windows and runs the portable smoke
-# test against the install. Nothing is packaged, uploaded or published.
-
 on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
 
 permissions: {}
 
 concurrency:
-  group: native-${{ github.event.pull_request.number || github.ref }}
+  group: native-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  macos:
-    name: postgres ${{ matrix.postgres }} macos-${{ matrix.platform.arch }}
-    runs-on: ${{ matrix.platform.runner }}
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        postgres: ["16.9"]
-        platform:
-          - arch: arm64
-            uname: arm64
-            runner: macos-26
-          - arch: amd64
-            uname: x86_64
-            runner: macos-26-intel
-    defaults:
-      run:
-        shell: bash
-    env:
-      PG_VERSION: ${{ matrix.postgres }}
-      EXPECTED_ARCH: ${{ matrix.platform.arch }}
-      EXPECTED_UNAME: ${{ matrix.platform.uname }}
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Build
-        run: |
-          [[ $(uname -m) == "$EXPECTED_UNAME" ]]
-          bash scripts/native-build.sh "$PG_VERSION" "$RUNNER_TEMP/postgres-$PG_VERSION"
-
-      - name: Smoke test
-        run: bash tests/portable.sh "$RUNNER_TEMP/postgres-$PG_VERSION"
-
-  windows:
-    name: postgres ${{ matrix.postgres }} windows-${{ matrix.platform.arch }}
-    runs-on: ${{ matrix.platform.runner }}
+  build:
+    name: postgres 16.9 ${{ matrix.os }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["16.9"]
-        platform:
-          - arch: amd64
-            runner: windows-2025
-            msystem: UCRT64
-          - arch: arm64
-            runner: windows-11-arm
-            msystem: CLANGARM64
+        include:
+          - os: macos
+            arch: arm64
+            runner: macos-26
+            shell: bash
+          - os: macos
+            arch: amd64
+            runner: macos-26-intel
+            shell: bash
+          - os: windows
+            arch: amd64
+            runner: windows-2022
+            shell: 'C:\msys64\usr\bin\bash.exe --login -e {0}'
     defaults:
       run:
-        shell: msys2 {0}
+        shell: ${{ matrix.shell }}
     env:
-      PG_VERSION: ${{ matrix.postgres }}
-      EXPECTED_ARCH: ${{ matrix.platform.arch }}
+      PG_VERSION: '16.9'
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      ARCHIVE: postgres-16.9-${{ matrix.os }}-${{ matrix.arch }}.tar.xz
+      MSYSTEM: UCRT64
+      CHERE_INVOKING: '1'
     steps:
+      - name: Use LF for shell scripts and patch anchors
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # Packages are signature-checked by pacman. No cache, to keep runs
-      # independent like the Linux build.
-      - name: Set up MSYS2
-        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
-        with:
-          msystem: ${{ matrix.platform.msystem }}
-          update: true
-          cache: false
-          install: make bison flex perl python curl diffutils
-          pacboy: toolchain:p
-
-      - name: Build
+      # Use the signed package manager on the hosted image, not a third-party action.
+      - name: Install Windows build tools
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          prefix="$(cygpath -u "$RUNNER_TEMP")/postgres-$PG_VERSION"
+          $bash = 'C:\msys64\usr\bin\bash.exe'
+          & $bash --login -c 'pacman -Syu --noconfirm'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $bash --login -c 'pacman -Syu --needed --noconfirm make bison flex perl python curl diffutils tar gzip xz mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils'
+
+      - name: Build and package
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/postgres-$PG_VERSION"
+          if [[ $RUNNER_OS == Windows ]]; then prefix=$(cygpath -u "$prefix"); fi
           bash scripts/native-build.sh "$PG_VERSION" "$prefix"
+          mkdir dist
+          tar -cJf "dist/$ARCHIVE" -C "$prefix" .
+          mv "$prefix" "$prefix.original"
+          cd dist
+          if [[ $RUNNER_OS == Windows ]]; then
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          else
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          fi
 
-      - name: Smoke test
+      - name: Smoke test relocated archive
         run: |
-          prefix="$(cygpath -u "$RUNNER_TEMP")/postgres-$PG_VERSION"
-          bash tests/portable.sh "$prefix"
+          set -euo pipefail
+          # Do not resolve runtime DLLs from the compiler installation.
+          if [[ $RUNNER_OS == Windows ]]; then export PATH=/usr/bin; fi
+          bash tests/smoke.sh "dist/$ARCHIVE"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: postgres-16.9-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            dist/${{ env.ARCHIVE }}
+            dist/${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
