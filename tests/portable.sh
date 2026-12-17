@@ -20,14 +20,16 @@ printf '%s\n' "$PGPASSWORD" >"$root/password"
 "$bin/initdb" -D "$root/data" -U postgres --no-sync -E UTF8 -A scram-sha-256 --pwfile="$root/password" >/dev/null
 rm "$root/password"
 printf "unix_socket_directories = ''\n" >>"$root/data/postgresql.conf"
-opts="-c listen_addresses=127.0.0.1 -p $PGPORT -c fsync=off -c full_page_writes=off -c synchronous_commit=off -c shared_buffers=4MB -c autovacuum=off -c restart_after_crash=off"
+opts="-c listen_addresses=127.0.0.1 -p $PGPORT -c fsync=off -c full_page_writes=off -c synchronous_commit=off -c shared_buffers=2MB -c autovacuum=off -c restart_after_crash=off"
 PG_FASTCLONE_PREFIX=tpl_ ctl -l "$root/log" -o "$opts" start || { tail -20 "$root/log"; exit 1; }
 sql() { "$bin/psql" -XAtq -v ON_ERROR_STOP=1 -d "$1" -c "$2" | tr -d '\r'; }
 strategy=' STRATEGY FILE_COPY'
 if (( $(sql postgres 'show server_version_num') < 150000 )); then strategy=''; fi
 clone() { sql postgres "CREATE DATABASE $1 TEMPLATE tpl_test$strategy"; }
 sql postgres 'CREATE DATABASE tpl_test'
-sql tpl_test 'CREATE TABLE t(i int PRIMARY KEY, val int); INSERT INTO t SELECT i,0 FROM generate_series(1, 8192) i; CREATE SEQUENCE s'
+# Keep t larger than shared_buffers so the scan after CHECKPOINT forces
+# PostgreSQL 18 I/O workers to reread pages after the first private write.
+sql tpl_test 'CREATE TABLE t(i int PRIMARY KEY, val int) WITH (fillfactor=10); INSERT INTO t SELECT i,0 FROM generate_series(1, 8192) i; CREATE SEQUENCE s'
 sql tpl_test 'VACUUM FREEZE t'
 rel=$(sql tpl_test "SELECT pg_relation_filenode('t')")
 size=$(sql tpl_test "SELECT pg_relation_size('t')")

@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         # Keep in sync with EXPECTED_ASSETS in release.yml.
-        postgres: ["13.23", "17.12"]
+        postgres: ["13.23", "17.12", "18.7"]
         platform:
           - arch: amd64
             uname: x86_64
