@@ -14,15 +14,16 @@ concurrency:
 
 jobs:
   build:
-    name: postgres 16.9 ${{ matrix.os }}-${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
+    name: postgres ${{ matrix.postgres }} ${{ matrix.platform.os }}-${{ matrix.platform.arch }}
+    runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 90
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        include:
+        postgres: ["16.9", "18.7"]
+        platform:
           - os: macos
             arch: arm64
             runner: macos-26
@@ -37,11 +38,11 @@ jobs:
             shell: 'C:\msys64\usr\bin\bash.exe --login -e {0}'
     defaults:
       run:
-        shell: ${{ matrix.shell }}
+        shell: ${{ matrix.platform.shell }}
     env:
-      PG_VERSION: '16.9'
-      EXPECTED_ARCH: ${{ matrix.arch }}
-      ARCHIVE: postgres-16.9-${{ matrix.os }}-${{ matrix.arch }}.tar.xz
+      PG_VERSION: ${{ matrix.postgres }}
+      EXPECTED_ARCH: ${{ matrix.platform.arch }}
+      ARCHIVE: postgres-${{ matrix.postgres }}-${{ matrix.platform.os }}-${{ matrix.platform.arch }}.tar.xz
       MSYSTEM: UCRT64
       CHERE_INVOKING: '1'
     steps:
@@ -106,7 +107,7 @@ jobs:
       - name: Upload archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: postgres-16.9-${{ matrix.os }}-${{ matrix.arch }}
+          name: postgres-${{ matrix.postgres }}-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
           path: |
             dist/${{ env.ARCHIVE }}
             dist/${{ env.ARCHIVE }}.sha256

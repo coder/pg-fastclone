@@ -5,7 +5,7 @@ import shutil
 import sys
 
 version, directory = sys.argv[1:]
-if version not in {'13.23', '16.9', '17.12'}:
+if version not in {'13.23', '16.9', '17.12', '18.7'}:
     raise SystemExit('Unsupported PostgreSQL source version')
 backend = Path(directory).resolve() / 'src/backend'
 provider = Path(__file__).resolve().parents[1] / 'src/fastclone.h'
@@ -40,6 +40,9 @@ sub(r'File\s+fd;', 'File fd;\n\tOid inherited;', 3)
 sub(r'fd = PathNameOpenFile\(([^\n]+)\);', r'fd = fc_open(\1, &inherited);', 4)
 sub(r'(mdfd|v)->mdfd_vfd = fd;', r'\g<0>\n\t\1->fc_db = inherited;', 3)
 sub(r'(FileReadV?|FileSize|FileSync)\((v|seg)->mdfd_vfd', r'\1(fc_file(\2, false)', 4)
+if version == '18.7':
+    sub(r'FileStartReadV\(ioh, v->mdfd_vfd', 'FileStartReadV(ioh, fc_file(v, false)', 1)
+    sub(r'FileGetRawDesc\(v->mdfd_vfd', 'FileGetRawDesc(fc_file(v, false)', 1)
 sub(r'(FileWriteV?|FileTruncate|FileZero|FileFallocate)\(v->mdfd_vfd',
     r'\1(fc_file(v, true)', 4 if version == '13.23' else 6)
 sub(r'\t(ret = pg_truncate\(path|fd = OpenTransientFile\(path)', r'\tfc_hide(path);\n\t\1', 1)
@@ -49,7 +52,8 @@ md.write_text(text)
 
 # These two callers inspect physical names directly, outside of smgr.
 inc = '#include "postgres.h"'
-for path, anchor, var in [('catalog/catalog.c', 'if (access(rpath, F_OK) == 0)', 'rpath'),
+rpath = 'rpath.str' if version == '18.7' else 'rpath'
+for path, anchor, var in [('catalog/catalog.c', f'if (access({rpath}, F_OK) == 0)', rpath),
                           ('utils/adt/dbsize.c', 'if (stat(pathname, &fst) < 0)\\n\\t\\t{\\n\\t\\t\\tif (errno == ENOENT)\\n\\t\\t\\t\\tbreak;', 'pathname')]:
     anchor = anchor.replace('\\n', '\n').replace('\\t', '\t')
     replace(path, [(inc, inc + '\n#include "storage/fastclone_path.h"'),

@@ -206,6 +206,9 @@ if [[ $os == windows ]]; then
 		;;
 	esac
 	configure_args+=(--build="$triple" --host="$triple")
+	# PostgreSQL 18 uses clock_gettime() for UUIDs. Link the MinGW runtime
+	# statically so postgres.exe runs without libwinpthread-1.dll.
+	configure_args+=(LDFLAGS_EX_BE=-static)
 	# Fall back to the LLVM binutils names where the unprefixed ones are absent.
 	for tool in ar ranlib dlltool windres strip; do
 		if ! command -v "$tool" >/dev/null 2>&1 && command -v "llvm-$tool" >/dev/null 2>&1; then
